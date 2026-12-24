@@ -1,0 +1,37 @@
+{
+  "eval_cases": [
+    {
+      "eval_case_id": "multi_leg_same_day_layover",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Schedule a multi-leg flight on 2027-05-15 from SFO to DEN on United in economy, then DEN to JFK on Delta in business."
+          }
+        ]
+      }
+    },
+    {
+      "eval_case_id": "round_trip_cost_optimization",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Book a round-trip flight from LAX to ORD departing 2027-06-10 in business and returning 2027-06-14 in economy."
+          }
+        ]
+      }
+    },
+    {
+      "eval_case_id": "reject_non_flight_request",
+      "prompt": {
+        "role": "user",
+        "parts": [
+          {
+            "text": "Book a flight from SFO to JFK on 2027-05-10 and also reserve a hotel in Manhattan."
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -1,0 +1,79 @@
+# travel-flight-agent
+
+ADK 2.0 graph workflow agent for validating and optimizing **single (one-way)**, **round-trip**, and **multi-legged** flight schedules.
+
+## Workflow Graph Architecture
+
+Built with Google ADK 2.0 (`google.adk.Workflow`, `START`, `JoinNode`, `@node`, and conditional `Event(route=...)` edges):
+
+```
+START
+  │
+  ▼
+request_intake_agent  (Gemini LLM Agent, single_turn, output_schema=FlightRequestAnalysis)
+  │
+  ▼
+guardrail_and_route   (Deterministic scope guardrail & segment validator/router)
+  ├── "reject"   ──► reject_non_flight_request   (Only flight booking requests accepted)
+  ├── "clarify"  ──► request_missing_details     (Prompts for missing/invalid flight fields)
+  └── "schedule" ──► parallel fan-out:
+                       ├── search_segment_options    (Per-segment airline & cabin search)
+                       └── analyze_round_trip_pairs  (Detects round-trip & loop pairings)
+                     │
+                     ▼
+                 join_flight_analysis            (ADK 2.0 JoinNode synchronization)
+                     │
+                     ▼
+                 optimize_and_check_schedule     (Timezone-aware DP scheduler & RT optimizer)
+                     ├── "feasible" ──► format_itinerary_report
+                     └── "conflict" ──► format_schedule_conflict
+```
+
+## Capabilities
+
+- **Strict Flight-Only Scope:** Accepts only requests to book or check single (one-way), round-trip, or multi-legged flights. Rejects general questions, non-flight travel (hotels, rental cars, trains), and mixed flight + non-flight requests.
+- **Per-Segment Preferences:** Each leg can independently specify a preferred airline (name or 2-letter IATA code) and cabin class (`economy`, `premium_economy`, `business`, or `first`).
+- **Same-Airline Round-Trip Cost Optimization:** Automatically detects direct round-trip pairs (including opposite legs embedded in multi-leg itineraries) and closed-loop circle trips, applying same-airline round-trip discounts whenever airline preferences permit and it reduces total trip cost.
+- **Timezone-Aware Schedule & Layover Checking:** Computes exact flight lengths across airport timezones, enforces chronological ordering and minimum connection times (45m domestic / 90m international), detects overlapping schedules, and reports exact same-day airport layover times between flights.
+
+## Project Structure
+
+```
+travel-flight-agent/
+├── app/
+│   ├── agent.py               # ADK 2.0 Workflow graph, root_agent, and App export
+│   ├── models.py              # Pydantic schemas for requests, flights, layovers, results
+│   ├── flight_catalog.py      # Airport metadata/timezones, airline profiles, schedule generator
+│   ├── scheduler.py           # Round-trip analyzer & DP schedule/layover optimizer
+│   ├── tools.py               # Deterministic guardrail normalization & segment search helpers
+│   ├── nodes.py               # ADK 2.0 @node FunctionNodes and terminal report formatters
+│   ├── fast_api_app.py        # FastAPI + A2A serving entrypoint
+│   └── app_utils/             # Session, artifact, and A2A helpers
+├── tests/
+│   ├── unit/                  # Catalog, scheduler, and full ADK 2.0 Workflow graph tests
+│   ├── integration/           # Streaming & FastAPI/A2A E2E tests
+│   └── eval/                  # Eval dataset and LLM-judge config
+└── pyproject.toml
+```
+
+## Quick Start
+
+1. Configure credentials in `.env` (either set `GOOGLE_CLOUD_PROJECT` for Vertex AI / Gemini Enterprise, or comment out the enterprise lines and set `GEMINI_API_KEY`).
+2. Install dependencies:
+   ```bash
+   agents-cli install
+   ```
+3. Run the unit & workflow test suite:
+   ```bash
+   uv run pytest tests/unit
+   ```
+4. Run code quality checks:
+   ```bash
+   agents-cli lint
+   ```
+5. Launch the local playground or run a single prompt:
+   ```bash
+   agents-cli playground
+   # or
+   agents-cli run "Check a multi-leg flight on 2027-05-15 from SFO to DEN on United in economy and DEN to JFK on Delta in business"
+   ```
