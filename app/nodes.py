@@ -24,6 +24,7 @@ from google.adk.workflow import node
 from google.genai import types
 
 from app.app_utils.logging_config import get_structured_logger, log_structured
+from app.app_utils.memory_plugin import USER_PREFERENCE_STATE_KEY
 from app.models import (
     FlightRequestAnalysis,
     FlightSearchBundle,
@@ -136,7 +137,17 @@ def optimize_and_check_schedule(node_input: dict[str, Any], ctx: Context) -> Eve
     rt_analysis = RoundTripAnalysis.model_validate(
         node_input["analyze_round_trip_pairs"]
     )
-    evaluation = evaluate_and_optimize_schedule(search_bundle, rt_analysis)
+    pref_profile = ctx.state.get(USER_PREFERENCE_STATE_KEY)
+    learned_airlines = (
+        list(pref_profile.get("top_airlines") or [])
+        if isinstance(pref_profile, dict)
+        else []
+    )
+    evaluation = evaluate_and_optimize_schedule(
+        search_bundle,
+        rt_analysis,
+        learned_preferred_airlines=learned_airlines,
+    )
     ctx.state["schedule_evaluation"] = evaluation.model_dump()
     route = "feasible" if evaluation.feasible else "conflict"
     log_structured(
@@ -153,6 +164,8 @@ def optimize_and_check_schedule(node_input: dict[str, Any], ctx: Context) -> Eve
         round_trip_applied=evaluation.round_trip_summary.applied,
         total_cost_usd=evaluation.total_cost_usd,
         total_savings_usd=evaluation.round_trip_summary.total_savings_usd,
+        learned_preferred_airlines=learned_airlines,
+        preferred_airline_highlighted=evaluation.preferred_airline_comparison is not None,
         warning_count=len(evaluation.warnings),
         conflict_count=len(evaluation.conflict_reasons),
     )
@@ -242,10 +255,14 @@ def format_itinerary_report(node_input: ScheduleEvaluationResult) -> Event:
                 f"saved ${leg.discount_usd:,.2f} off ${leg.base_one_way_price_usd:,.2f})*"
             )
 
+        preferred_badge = (
+            " ★ *Your Preferred Airline*" if leg.is_learned_preferred_airline else ""
+        )
+
         lines.extend(
             [
                 f"**Leg {leg.leg_number}: {leg.origin} -> {leg.destination}** "
-                f"({leg.airline_name} `{leg.flight_number}`)",
+                f"({leg.airline_name} `{leg.flight_number}`){preferred_badge}",
                 f"- **Route:** {leg.origin_name} ({leg.origin}) -> "
                 f"{leg.destination_name} ({leg.destination})",
                 f"- **Departure:** {leg.departure_local}",
@@ -300,6 +317,44 @@ def format_itinerary_report(node_input: ScheduleEvaluationResult) -> Event:
             lines.append(f"- {pair_desc}")
         for note in node_input.round_trip_summary.notes:
             lines.append(f"- {note}")
+        lines.append("")
+
+    pref = node_input.preferred_airline_comparison
+    if pref is not None:
+        lines.extend(["### Your Preferred Airline Highlight", ""])
+        if pref.already_selected:
+            lines.append(
+                f"- ★ **{pref.airline_name} ({pref.airline_code})** — "
+                f"{pref.note or 'Already selected as the lowest-cost feasible option.'}"
+            )
+        elif pref.feasible and pref.total_cost_usd is not None:
+            diff = pref.cost_difference_usd or 0.0
+            diff_str = (
+                f"+${diff:,.2f} vs. lowest-cost option"
+                if diff > 0
+                else (
+                    f"-${abs(diff):,.2f} vs. lowest-cost option"
+                    if diff < 0
+                    else "same cost as lowest-cost option"
+                )
+            )
+            rt_note = (
+                f" (includes ${pref.round_trip_savings_usd:,.2f} same-airline round-trip discount)"
+                if pref.round_trip_applied and pref.round_trip_savings_usd > 0
+                else ""
+            )
+            lines.append(
+                f"- **Your Preferred Airline Option ({pref.airline_name} `{pref.airline_code}`):** "
+                f"**${pref.total_cost_usd:,.2f}** ({diff_str}){rt_note}"
+            )
+            if pref.total_flight_formatted:
+                lines.append(f"- **Total Flight Time:** {pref.total_flight_formatted}")
+            for leg_line in pref.legs_summary:
+                lines.append(f"  - {leg_line}")
+            for layover_line in pref.same_day_layover_summary:
+                lines.append(f"  - {layover_line}")
+        elif pref.note:
+            lines.append(f"- {pref.note}")
         lines.append("")
 
     if node_input.warnings:

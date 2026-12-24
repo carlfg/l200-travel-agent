@@ -22,12 +22,19 @@ from typing import Any
 from google.adk import Agent, Workflow
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.apps import App
+from google.adk.apps.app import EventsCompactionConfig
 from google.adk.models import Gemini
 from google.adk.workflow import DEFAULT_ROUTE, JoinNode, START
 from google.genai import types
 
+from app.app_utils.compaction import create_compaction_config
 from app.app_utils.logging_config import configure_structured_logging
+from app.app_utils.memory_plugin import (
+    USER_PREFERENCE_STATE_KEY,
+    AirlinePreferenceMemoryPlugin,
+)
 from app.app_utils.observability_plugin import FlightObservabilityPlugin
+from app.flight_catalog import AIRLINES
 from app.models import FlightRequestAnalysis
 from app.nodes import (
     analyze_round_trip_pairs,
@@ -43,11 +50,49 @@ from app.nodes import (
 MODEL = "gemini-4-hydrogen"
 
 
-def _build_intake_instruction(_ctx: ReadonlyContext) -> str:
-    """Build intake prompt with the current date for resolving relative dates."""
+def _build_intake_instruction(ctx: ReadonlyContext) -> str:
+    """Build intake prompt with current date, learned airline preferences, and compacted history."""
     today = datetime.date.today().isoformat()
+
+    learned_section = ""
+    pref_profile = ctx.state.get(USER_PREFERENCE_STATE_KEY)
+    if isinstance(pref_profile, dict) and pref_profile.get("top_airlines"):
+        top_codes = [
+            str(code) for code in pref_profile["top_airlines"] if str(code) in AIRLINES
+        ]
+        if top_codes:
+            ranked_labels = ", ".join(
+                f"{AIRLINES[c].name} ({c})" for c in top_codes[:3]
+            )
+            learned_section = (
+                f"\nLEARNED USER AIRLINE PREFERENCES (most preferred first): {ranked_labels}.\n"
+                "- If the user asks for 'my usual airline', 'my preferred airline', or "
+                "'same airline as before', set `preferred_airline` to the #1 airline above.\n"
+                "- Otherwise, leave `preferred_airline` as `null` when unspecified so the "
+                "optimizer can compare the lowest-cost schedule alongside the preferred airline.\n"
+            )
+
+    compacted_section = ""
+    session = getattr(ctx, "session", None)
+    if session is not None and getattr(session, "events", None):
+        for event in reversed(session.events):
+            compaction = event.actions.compaction if event.actions else None
+            if (
+                compaction is not None
+                and compaction.compacted_content is not None
+                and compaction.compacted_content.parts
+            ):
+                summary_text = " ".join(
+                    p.text for p in compaction.compacted_content.parts if p.text
+                ).strip()
+                if summary_text:
+                    compacted_section = (
+                        f"\nCOMPACTED PRIOR CONVERSATION CONTEXT:\n{summary_text}\n"
+                    )
+                break
+
     return f"""You are the strict intake classifier and structured parser for a flight scheduling workflow.
-Today's date is {today}.
+Today's date is {today}.{learned_section}{compacted_section}
 
 CRITICAL SCOPE POLICY:
 - ONLY accept requests asking to book, check, or schedule a SINGLE (one-way), ROUND-TRIP, or MULTI-LEGGED flight, and NOTHING ELSE.
@@ -165,18 +210,31 @@ def create_flight_app(
     *,
     workflow: Workflow | None = None,
     observability_plugin: FlightObservabilityPlugin | None = None,
+    memory_plugin: AirlinePreferenceMemoryPlugin | None = None,
+    compaction_config: EventsCompactionConfig | None = None,
     app_name: str = "app",
 ) -> App:
-    """Create the ADK App with PII redaction and intent-vs-outcome observability."""
-    plugin = (
+    """Create the ADK App with PII redaction, compaction, and async memory learning."""
+    obs_plugin = (
         observability_plugin
         if observability_plugin is not None
         else FlightObservabilityPlugin(redact_user_messages=True)
     )
+    mem_plugin = (
+        memory_plugin
+        if memory_plugin is not None
+        else AirlinePreferenceMemoryPlugin()
+    )
+    effective_compaction = (
+        compaction_config
+        if compaction_config is not None
+        else create_compaction_config()
+    )
     return App(
         root_agent=workflow if workflow is not None else root_agent,
         name=app_name,
-        plugins=[plugin],
+        plugins=[obs_plugin, mem_plugin],
+        events_compaction_config=effective_compaction,
     )
 
 

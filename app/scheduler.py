@@ -26,6 +26,7 @@ from app.models import (
     FlightSearchBundle,
     LayoverDetail,
     LayoverStatus,
+    PreferredAirlineComparison,
     RoundTripAnalysis,
     RoundTripOptimizationSummary,
     RoundTripPairCandidate,
@@ -449,17 +450,181 @@ def _diagnose_schedule_conflicts(
     return reasons
 
 
+def _build_preferred_airline_comparison(
+    *,
+    search_bundle: FlightSearchBundle,
+    rt_analysis: RoundTripAnalysis,
+    options_per_segment: list[list[FlightOption]],
+    best_legs: list[ScheduledLeg],
+    best_total_cost: float,
+    best_total_flight_formatted: str,
+    best_rt_summary: RoundTripOptimizationSummary,
+    learned_preferred_airlines: list[str],
+) -> PreferredAirlineComparison | None:
+    """Build an Option A highlight/comparison for the user's top learned preferred airline."""
+    valid_learned = [code for code in learned_preferred_airlines if code in AIRLINES]
+    if not valid_learned:
+        return None
+
+    top_code = valid_learned[0]
+    airline = AIRLINES[top_code]
+    seg_results = search_bundle.segment_results
+    unlocked_indices = [
+        seg.segment_index
+        for seg in seg_results
+        if seg.preferred_airline_code is None
+    ]
+
+    # Check if the optimal schedule already uses the preferred airline on all unlocked legs
+    # (or on every leg when all legs were already requested on that carrier).
+    already_all_preferred = all(leg.airline_code == top_code for leg in best_legs)
+    already_unlocked_preferred = bool(unlocked_indices) and all(
+        best_legs[idx].airline_code == top_code for idx in unlocked_indices
+    )
+    if already_all_preferred or already_unlocked_preferred:
+        return PreferredAirlineComparison(
+            airline_code=top_code,
+            airline_name=airline.name,
+            feasible=True,
+            already_selected=True,
+            total_cost_usd=best_total_cost,
+            cost_difference_usd=0.0,
+            round_trip_applied=best_rt_summary.applied,
+            round_trip_savings_usd=best_rt_summary.total_savings_usd,
+            total_flight_formatted=best_total_flight_formatted,
+            note=(
+                f"The lowest-cost feasible schedule already flies your preferred airline, "
+                f"{airline.name} ({top_code})."
+            ),
+        )
+
+    # If the user explicitly pinned every segment to other airlines, don't second-guess them.
+    if not unlocked_indices:
+        return None
+
+    # Construct a comparison plan locking every unlocked segment to top_code while
+    # preserving any explicit per-segment airline overrides and applying round-trip discounts.
+    locks: dict[int, str] = {}
+    for seg in seg_results:
+        locks[seg.segment_index] = seg.preferred_airline_code or top_code
+
+    discounts: dict[int, float] = {}
+    ptypes: dict[int, str] = {}
+    partners: dict[int, int] = {}
+    descs: list[str] = []
+    paired_indices: set[int] = set()
+
+    for pair in rt_analysis.direct_pairs:
+        i = pair.outbound_segment_index
+        j = pair.return_segment_index
+        if locks.get(i) == locks.get(j) and locks[i] in AIRLINES:
+            pair_airline = AIRLINES[locks[i]]
+            discounts[i] = pair_airline.round_trip_discount
+            discounts[j] = pair_airline.round_trip_discount
+            ptypes[i] = "same_airline_round_trip"
+            ptypes[j] = "same_airline_round_trip"
+            partners[i] = j
+            partners[j] = i
+            paired_indices.add(i)
+            paired_indices.add(j)
+            descs.append(
+                f"Legs {i + 1} & {j + 1} ({pair.origin} <-> {pair.destination}) "
+                f"on {pair_airline.name} ({pair_airline.code})"
+            )
+
+    if (
+        rt_analysis.circle_trip_eligible
+        and len(paired_indices) < len(seg_results)
+        and len(set(locks.values())) == 1
+    ):
+        loop_code = next(iter(locks.values()))
+        loop_airline = AIRLINES[loop_code]
+        circle_disc = round(loop_airline.round_trip_discount * CIRCLE_TRIP_DISCOUNT_FACTOR, 4)
+        for idx in range(len(seg_results)):
+            discounts[idx] = circle_disc
+            ptypes[idx] = "same_airline_circle_trip"
+        descs.append(f"Closed-loop circle trip on {loop_airline.name} ({loop_code})")
+
+    pref_plan = _PricingPlan(
+        label=f"preferred_comparison_{top_code}",
+        airline_locks=locks,
+        discount_rates=discounts,
+        pricing_types=ptypes,
+        paired_partners=partners,
+        pair_descriptions=tuple(descs),
+    )
+
+    solved = _solve_plan_dp(options_per_segment, pref_plan, allow_tight=False)
+    if solved is None:
+        solved = _solve_plan_dp(options_per_segment, pref_plan, allow_tight=True)
+
+    if solved is None:
+        return PreferredAirlineComparison(
+            airline_code=top_code,
+            airline_name=airline.name,
+            feasible=False,
+            already_selected=False,
+            note=(
+                f"Your preferred airline, {airline.name} ({top_code}), does not have "
+                "a feasible schedule across all requested segments/cabins."
+            ),
+        )
+
+    legs_summary: list[str] = []
+    raw_sum = 0.0
+    for idx, f in enumerate(solved.flights):
+        disc = pref_plan.discount_rates.get(idx, 0.0)
+        leg_price = round(f.one_way_price_usd * (1.0 - disc), 2)
+        raw_sum += f.one_way_price_usd
+        legs_summary.append(
+            f"Leg {idx + 1}: {f.origin} -> {f.destination} ({f.airline_name} `{f.flight_number}`, "
+            f"{format_duration(f.duration_minutes)}, ${leg_price:,.2f})"
+        )
+
+    layover_summary: list[str] = []
+    for idx in range(len(solved.flights) - 1):
+        conn = _check_connection(solved.flights[idx], solved.flights[idx + 1])
+        if conn.same_day:
+            layover_summary.append(
+                f"Same-day layover at {solved.flights[idx].destination} "
+                f"(between Leg {idx + 1} & Leg {idx + 2}): {format_duration(conn.gap_minutes)}"
+            )
+
+    cost_diff = round(solved.total_cost - best_total_cost, 2)
+    rt_savings = round(max(0.0, raw_sum - solved.total_cost), 2)
+    return PreferredAirlineComparison(
+        airline_code=top_code,
+        airline_name=airline.name,
+        feasible=True,
+        already_selected=False,
+        total_cost_usd=solved.total_cost,
+        cost_difference_usd=cost_diff,
+        round_trip_applied=bool(pref_plan.pair_descriptions),
+        round_trip_savings_usd=rt_savings,
+        total_flight_formatted=format_duration(solved.total_flight_minutes),
+        legs_summary=legs_summary,
+        same_day_layover_summary=layover_summary,
+    )
+
+
 def evaluate_and_optimize_schedule(
     search_bundle: FlightSearchBundle,
     rt_analysis: RoundTripAnalysis,
+    *,
+    learned_preferred_airlines: list[str] | None = None,
 ) -> ScheduleEvaluationResult:
     """Validate multi-leg timing/layovers and optimize total cost with round-trip fares."""
+    learned_list = [
+        code for code in (learned_preferred_airlines or []) if code in AIRLINES
+    ]
+    learned_set = set(learned_list)
     options_per_segment = [seg.options for seg in search_bundle.segment_results]
 
     if not options_per_segment or any(not opts for opts in options_per_segment):
         return ScheduleEvaluationResult(
             feasible=False,
             trip_type=search_bundle.trip_type,
+            learned_preferred_airlines=learned_list,
             conflict_reasons=_diagnose_schedule_conflicts(search_bundle),
         )
 
@@ -547,6 +712,7 @@ def evaluate_and_optimize_schedule(
                 final_price_usd=final_price,
                 pricing_type=pricing_type,  # type: ignore[arg-type]
                 paired_with_leg=(partner_seg_idx + 1) if partner_seg_idx is not None else None,
+                is_learned_preferred_airline=flight.airline_code in learned_set,
             )
         )
 
@@ -638,17 +804,31 @@ def evaluate_and_optimize_schedule(
         notes=rt_notes,
     )
 
+    total_flight_formatted = format_duration(total_flight_minutes)
+    pref_comparison = _build_preferred_airline_comparison(
+        search_bundle=search_bundle,
+        rt_analysis=rt_analysis,
+        options_per_segment=options_per_segment,
+        best_legs=scheduled_legs,
+        best_total_cost=total_cost,
+        best_total_flight_formatted=total_flight_formatted,
+        best_rt_summary=rt_summary,
+        learned_preferred_airlines=learned_list,
+    )
+
     return ScheduleEvaluationResult(
         feasible=True,
         trip_type=search_bundle.trip_type,
         legs=scheduled_legs,
         same_day_layovers=same_day_layovers,
         total_flight_minutes=total_flight_minutes,
-        total_flight_formatted=format_duration(total_flight_minutes),
+        total_flight_formatted=total_flight_formatted,
         total_same_day_layover_minutes=total_same_day_layover_minutes,
         total_same_day_layover_formatted=format_duration(total_same_day_layover_minutes),
         total_cost_usd=total_cost,
         round_trip_summary=rt_summary,
+        learned_preferred_airlines=learned_list,
+        preferred_airline_comparison=pref_comparison,
         warnings=warnings,
         conflict_reasons=[],
     )

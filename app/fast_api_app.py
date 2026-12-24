@@ -30,6 +30,7 @@ from app.app_utils.logging_config import (
     get_structured_logger,
     log_structured,
 )
+from app.app_utils.memory_plugin import AirlinePreferenceMemoryPlugin
 
 load_dotenv()
 configure_structured_logging()
@@ -56,6 +57,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app=adk_app,
         session_service=services.get_session_service(),
         artifact_service=services.get_artifact_service(),
+        memory_service=services.get_memory_service(),
         auto_create_session=True,
     )
     app.state.runner = runner
@@ -76,7 +78,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app_name=adk_app.name,
         otel_to_cloud=otel_to_cloud,
     )
-    yield
+    try:
+        yield
+    finally:
+        for plugin in adk_app.plugins:
+            if isinstance(plugin, AirlinePreferenceMemoryPlugin):
+                await plugin.drain()
 
 
 app: FastAPI = get_fast_api_app(
@@ -85,6 +92,7 @@ app: FastAPI = get_fast_api_app(
     artifact_service_uri=services.ARTIFACT_SERVICE_URI,
     allow_origins=allow_origins,
     session_service_uri=services.SESSION_SERVICE_URI,
+    memory_service_uri=services.MEMORY_SERVICE_URI,
     otel_to_cloud=otel_to_cloud,
     lifespan=lifespan,
 )

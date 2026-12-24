@@ -38,6 +38,8 @@ guardrail_and_route   (Deterministic scope guardrail & segment validator/router)
 - **Structured JSON Logging & OTel Trace Correlation:** Emits Cloud-Logging-compatible single-line JSON logs (`app/app_utils/logging_config.py`) automatically correlated with active OpenTelemetry spans (`logging.googleapis.com/trace`, `spanId`, `trace_sampled`).
 - **Defense-in-Depth PII Redaction:** Automatically detects and masks payment cards (Luhn-validated), SSNs, emails, phone numbers, passports, Known Traveler Numbers, labeled DOBs, loyalty numbers, and secrets (`app/app_utils/pii_redaction.py`) both **before LLM inference** (via ADK `BasePlugin.on_user_message_callback`) and inside **all structured logs**, while preserving IATA codes, flight numbers, dates, and prices.
 - **Explicit Intent vs. Outcome Audit Logging:** `FlightObservabilityPlugin` (`app/app_utils/observability_plugin.py`) emits structured `request_received`, `intent_classified`, `schedule_evaluated`, and `invocation_outcome` audit records explicitly comparing parsed user intent against final workflow outcome and `fulfillment_status`.
+- **History Compaction & Preference-Preserving Summarization:** Configures ADK `EventsCompactionConfig` with `FlightHistorySummarizer` (`app/app_utils/compaction.py`) to compact long sessions on a sliding window while preserving learned airline/cabin preferences and scrubbing PII.
+- **Async Background Memory & Preferred Airline Highlighting (Option A):** `AirlinePreferenceMemoryPlugin` (`app/app_utils/memory_plugin.py`) learns user preferred airlines across turns, persists distilled preference profiles asynchronously via `asyncio.create_task()` to `VertexAiMemoryBankService` (or `InMemoryMemoryService` locally), hydrates preferences across new sessions, badges preferred airlines (`★ Your Preferred Airline`), and adds a side-by-side **"Your Preferred Airline Option"** comparison callout whenever another airline is cheaper.
 
 ## Project Structure
 
@@ -53,10 +55,12 @@ travel-flight-agent/
 │   ├── fast_api_app.py        # FastAPI + A2A serving entrypoint
 │   └── app_utils/
 │       ├── a2a.py             # A2A protocol route wiring
+│       ├── compaction.py      # Sliding-window EventsCompactionConfig & FlightHistorySummarizer
 │       ├── logging_config.py  # Structured JSON logging + OpenTelemetry trace correlation
+│       ├── memory_plugin.py   # Async background memory persistence & airline preference learning
 │       ├── observability_plugin.py # ADK BasePlugin for pre-LLM PII scrubbing & intent/outcome audit logs
 │       ├── pii_redaction.py   # Travel-safe PII/secret detection and masking
-│       └── services.py        # Shared ADK session/artifact services
+│       └── services.py        # Shared ADK session/artifact/memory services
 ├── tests/
 │   ├── unit/                  # Catalog, scheduler, and full ADK 2.0 Workflow graph tests
 │   ├── integration/           # Streaming & FastAPI/A2A E2E tests

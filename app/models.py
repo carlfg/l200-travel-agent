@@ -220,6 +220,24 @@ class ScheduledLeg(BaseModel):
         "one_way"
     )
     paired_with_leg: int | None = None
+    is_learned_preferred_airline: bool = False
+
+
+class PreferredAirlineComparison(BaseModel):
+    """Option A comparison showing the best feasible schedule on the user's learned preferred airline."""
+
+    airline_code: str
+    airline_name: str
+    feasible: bool
+    already_selected: bool = False
+    total_cost_usd: float | None = None
+    cost_difference_usd: float | None = None
+    round_trip_applied: bool = False
+    round_trip_savings_usd: float = 0.0
+    total_flight_formatted: str | None = None
+    legs_summary: list[str] = Field(default_factory=list)
+    same_day_layover_summary: list[str] = Field(default_factory=list)
+    note: str | None = None
 
 
 class LayoverDetail(BaseModel):
@@ -265,5 +283,7 @@ class ScheduleEvaluationResult(BaseModel):
     round_trip_summary: RoundTripOptimizationSummary = Field(
         default_factory=RoundTripOptimizationSummary
     )
+    learned_preferred_airlines: list[str] = Field(default_factory=list)
+    preferred_airline_comparison: PreferredAirlineComparison | None = None
     warnings: list[str] = Field(default_factory=list)
     conflict_reasons: list[str] = Field(default_factory=list)
