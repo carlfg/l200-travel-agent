@@ -20,12 +20,24 @@ import logging
 from typing import Any
 
 from google.adk import Context, Event
+from google.adk.events.request_input import RequestInput
 from google.adk.workflow import node
 from google.genai import types
 
+from app.app_utils.hitl import (
+    CARRIER_CHOICE_INTERRUPT_ID,
+    apply_carrier_choice,
+    get_confirmation_reasons,
+    requires_booking_confirmation,
+)
 from app.app_utils.logging_config import get_structured_logger, log_structured
 from app.app_utils.memory_plugin import USER_PREFERENCE_STATE_KEY
+from app.app_utils.model_routing import (
+    analyze_prompt_complexity,
+    get_reasoning_model_name,
+)
 from app.models import (
+    CarrierChoiceResponse,
     FlightRequestAnalysis,
     FlightSearchBundle,
     GuardrailOutcome,
@@ -63,6 +75,68 @@ def _model_text_event(text: str) -> Event:
         ),
         output=text,
     )
+
+
+@node(name="route_model_tier")
+def route_model_tier(node_input: str, ctx: Context) -> Event:
+    """Route user prompts strategically between fast and reasoning LLM intake tiers."""
+    has_compacted = False
+    session = getattr(ctx, "session", None)
+    if session is not None and getattr(session, "events", None):
+        has_compacted = any(
+            bool(ev.actions and ev.actions.compaction is not None)
+            for ev in session.events
+        )
+
+    assessment = analyze_prompt_complexity(
+        node_input,
+        has_compacted_history=has_compacted,
+    )
+    ctx.state["raw_user_prompt"] = node_input
+    ctx.state["model_routing"] = {
+        "tier": assessment.tier,
+        "selected_model": assessment.selected_model,
+        "score": assessment.score,
+        "reasons": assessment.reasons,
+        "escalated": False,
+    }
+    log_structured(
+        _LOGGER,
+        logging.INFO,
+        f"Complexity router selected '{assessment.tier}' tier ({assessment.selected_model})",
+        event_type="model_routed",
+        node="route_model_tier",
+        model_tier=assessment.tier,
+        selected_model=assessment.selected_model,
+        complexity_score=assessment.score,
+        complexity_reasons=assessment.reasons,
+    )
+    return Event(output=node_input, route=assessment.tier)
+
+
+@node(name="check_intake_confidence")
+def check_intake_confidence(node_input: FlightRequestAnalysis, ctx: Context) -> Event:
+    """Escalate ambiguous fast-tier parses to the reasoning tier, else continue."""
+    if node_input.needs_complex_reasoning:
+        routing = dict(ctx.state.get("model_routing") or {})
+        routing["tier"] = "reasoning"
+        routing["selected_model"] = get_reasoning_model_name()
+        routing["escalated"] = True
+        ctx.state["model_routing"] = routing
+        log_structured(
+            _LOGGER,
+            logging.INFO,
+            "Fast intake flagged complex request; escalating to reasoning tier",
+            event_type="model_escalated",
+            node="check_intake_confidence",
+            from_tier="fast",
+            to_tier="reasoning",
+            selected_model=routing["selected_model"],
+        )
+        raw_prompt = str(ctx.state.get("raw_user_prompt") or "")
+        return Event(output=raw_prompt, route="escalate")
+
+    return Event(output=node_input.model_dump(), route="continue")
 
 
 @node(name="guardrail_and_route")
@@ -175,6 +249,99 @@ def optimize_and_check_schedule(node_input: dict[str, Any], ctx: Context) -> Eve
     )
 
 
+@node(name="choose_preferred_airline_option", rerun_on_resume=True)
+def choose_preferred_airline_option(
+    node_input: ScheduleEvaluationResult, ctx: Context
+) -> ScheduleEvaluationResult | RequestInput:
+    """HITL RequestInput pause letting the user pick lowest-cost vs. preferred airline."""
+    pref = node_input.preferred_airline_comparison
+    if pref is None or not pref.feasible or pref.already_selected:
+        return node_input
+
+    if CARRIER_CHOICE_INTERRUPT_ID in ctx.resume_inputs:
+        raw_resp = ctx.resume_inputs[CARRIER_CHOICE_INTERRUPT_ID]
+        choice = (
+            str(raw_resp.get("choice", "lowest_cost"))
+            if isinstance(raw_resp, dict)
+            else str(raw_resp)
+        )
+        updated = apply_carrier_choice(node_input, choice)
+        ctx.state["schedule_evaluation"] = updated.model_dump()
+        log_structured(
+            _LOGGER,
+            logging.INFO,
+            f"Human selected '{updated.human_selected_option}' itinerary option",
+            event_type="hitl_resumed",
+            node="choose_preferred_airline_option",
+            hitl_type="carrier_choice",
+            selected_option=updated.human_selected_option,
+            total_cost_usd=updated.total_cost_usd,
+        )
+        return updated
+
+    diff = pref.cost_difference_usd or 0.0
+    message = (
+        f"Your lowest-cost schedule is ${node_input.total_cost_usd:,.2f}, while your "
+        f"learned preferred airline ({pref.airline_name} {pref.airline_code}) is "
+        f"${pref.total_cost_usd:,.2f} (+${diff:,.2f}). "
+        "Choose 'lowest_cost' or 'preferred_airline' to proceed."
+    )
+    payload = {
+        "options": {
+            "lowest_cost": {
+                "total_cost_usd": node_input.total_cost_usd,
+                "airlines": [leg.airline_code for leg in node_input.legs],
+                "total_flight_time": node_input.total_flight_formatted,
+            },
+            "preferred_airline": {
+                "airline_code": pref.airline_code,
+                "airline_name": pref.airline_name,
+                "total_cost_usd": pref.total_cost_usd,
+                "cost_difference_usd": diff,
+                "total_flight_time": pref.total_flight_formatted,
+            },
+        }
+    }
+    return RequestInput(
+        interrupt_id=CARRIER_CHOICE_INTERRUPT_ID,
+        message=message,
+        payload=payload,
+        response_schema=CarrierChoiceResponse,
+    )
+
+
+@node(
+    name="confirm_itinerary_booking",
+    require_confirmation=requires_booking_confirmation,
+)
+def confirm_itinerary_booking(
+    node_input: ScheduleEvaluationResult, ctx: Context
+) -> ScheduleEvaluationResult:
+    """HITL confirmation gate for high-value, First Class, or warning itineraries."""
+    reasons = get_confirmation_reasons(node_input)
+    was_confirmed = bool(ctx.tool_confirmation and ctx.tool_confirmation.confirmed)
+    if was_confirmed:
+        log_structured(
+            _LOGGER,
+            logging.INFO,
+            "Human confirmed high-value or warning itinerary",
+            event_type="hitl_resumed",
+            node="confirm_itinerary_booking",
+            hitl_type="booking_confirmation",
+            confirmed=True,
+            confirmation_reasons=reasons,
+            total_cost_usd=node_input.total_cost_usd,
+        )
+    updated = node_input.model_copy(
+        update={
+            "human_confirmed": was_confirmed,
+            "confirmation_reasons": reasons,
+        }
+    )
+    ctx.state["schedule_evaluation"] = updated.model_dump()
+    return updated
+
+
 @node(name="reject_non_flight_request")
 def reject_non_flight_request(node_input: GuardrailOutcome) -> Event:
     """Terminal node rejecting any request that is not strictly flight booking."""
@@ -205,43 +372,77 @@ def request_missing_details(node_input: GuardrailOutcome) -> Event:
 
 
 @node(name="format_itinerary_report")
-def format_itinerary_report(node_input: ScheduleEvaluationResult) -> Event:
+def format_itinerary_report(node_input: dict[str, Any]) -> Event:
     """Terminal node formatting a verified flight itinerary, layovers, and costs."""
-    trip_label = _TRIP_TYPE_LABELS.get(node_input.trip_type, node_input.trip_type)
+    if (
+        isinstance(node_input, dict)
+        and node_input.get("error") == "This tool call is rejected."
+    ):
+        log_structured(
+            _LOGGER,
+            logging.INFO,
+            "Human declined itinerary confirmation; cancelled booking check",
+            event_type="hitl_resumed",
+            node="confirm_itinerary_booking",
+            hitl_type="booking_confirmation",
+            confirmed=False,
+        )
+        return _model_text_event(
+            "## Flight Schedule Check — Cancelled by User\n\n"
+            "You declined confirmation for this itinerary, so no flight booking was finalized.\n\n"
+            "Let me know if you'd like to adjust dates, cabin classes, or airline preferences."
+        )
+
+    evaluation = ScheduleEvaluationResult.model_validate(node_input)
+    trip_label = _TRIP_TYPE_LABELS.get(evaluation.trip_type, evaluation.trip_type)
     status_badge = (
-        "Feasible (with warnings)" if node_input.warnings else "Feasible"
+        "Feasible (with warnings)" if evaluation.warnings else "Feasible"
     )
 
     layover_by_after_leg = {
-        layover.after_leg: layover for layover in node_input.same_day_layovers
+        layover.after_leg: layover for layover in evaluation.same_day_layovers
     }
 
     lines: list[str] = [
         f"## Flight Schedule Check — {trip_label}",
         "",
         f"- **Schedule Status:** {status_badge}",
-        f"- **Total Legs:** {len(node_input.legs)}",
-        f"- **Total Flight Time:** {node_input.total_flight_formatted}",
     ]
-    if node_input.same_day_layovers:
+    if evaluation.human_confirmed:
+        lines.append("- **Human Approval:** Confirmed")
+    if evaluation.human_selected_option is not None:
+        selection_label = (
+            "Preferred Airline Option"
+            if evaluation.human_selected_option == "preferred_airline"
+            else "Lowest-Cost Option"
+        )
+        lines.append(f"- **Traveler Selection:** {selection_label}")
+    lines.extend(
+        [
+            f"- **Total Legs:** {len(evaluation.legs)}",
+            f"- **Total Flight Time:** {evaluation.total_flight_formatted}",
+        ]
+    )
+    if evaluation.same_day_layovers:
         lines.append(
             f"- **Total Same-Day Airport Layover Time:** "
-            f"{node_input.total_same_day_layover_formatted}"
+            f"{evaluation.total_same_day_layover_formatted}"
         )
-    lines.append(f"- **Total Estimated Cost:** ${node_input.total_cost_usd:,.2f}")
+    lines.append(f"- **Total Estimated Cost:** ${evaluation.total_cost_usd:,.2f}")
     if (
-        node_input.round_trip_summary.applied
-        and node_input.round_trip_summary.total_savings_usd > 0
+        evaluation.round_trip_summary.applied
+        and evaluation.round_trip_summary.total_savings_usd > 0
+        and evaluation.human_selected_option != "preferred_airline"
     ):
         lines.append(
             f"- **Same-Airline Round-Trip Savings:** "
-            f"${node_input.round_trip_summary.total_savings_usd:,.2f} "
-            f"(vs. ${node_input.round_trip_summary.one_way_baseline_usd:,.2f} one-way baseline)"
+            f"${evaluation.round_trip_summary.total_savings_usd:,.2f} "
+            f"(vs. ${evaluation.round_trip_summary.one_way_baseline_usd:,.2f} one-way baseline)"
         )
 
     lines.extend(["", "### Flight Legs", ""])
 
-    for leg in node_input.legs:
+    for leg in evaluation.legs:
         cabin_label = _CABIN_LABELS.get(leg.cabin_class, leg.cabin_class)
         pricing_tag = ""
         if leg.pricing_type == "same_airline_round_trip" and leg.paired_with_leg:
@@ -294,9 +495,9 @@ def format_itinerary_report(node_input: ScheduleEvaluationResult) -> Event:
                 )
         lines.append("")
 
-    if node_input.same_day_layovers:
+    if evaluation.same_day_layovers:
         lines.extend(["### Same-Day Airport Layovers", ""])
-        for layover in node_input.same_day_layovers:
+        for layover in evaluation.same_day_layovers:
             if layover.status == "airport_change":
                 lines.append(
                     f"- **Between Leg {layover.after_leg} and Leg {layover.before_leg}:** "
@@ -311,15 +512,15 @@ def format_itinerary_report(node_input: ScheduleEvaluationResult) -> Event:
                 )
         lines.append("")
 
-    if node_input.round_trip_summary.same_airline_pairs or node_input.round_trip_summary.notes:
+    if evaluation.round_trip_summary.same_airline_pairs or evaluation.round_trip_summary.notes:
         lines.extend(["### Round-Trip Cost Optimization", ""])
-        for pair_desc in node_input.round_trip_summary.same_airline_pairs:
+        for pair_desc in evaluation.round_trip_summary.same_airline_pairs:
             lines.append(f"- {pair_desc}")
-        for note in node_input.round_trip_summary.notes:
+        for note in evaluation.round_trip_summary.notes:
             lines.append(f"- {note}")
         lines.append("")
 
-    pref = node_input.preferred_airline_comparison
+    pref = evaluation.preferred_airline_comparison
     if pref is not None:
         lines.extend(["### Your Preferred Airline Highlight", ""])
         if pref.already_selected:
@@ -357,9 +558,9 @@ def format_itinerary_report(node_input: ScheduleEvaluationResult) -> Event:
             lines.append(f"- {pref.note}")
         lines.append("")
 
-    if node_input.warnings:
+    if evaluation.warnings:
         lines.extend(["### Scheduling Warnings", ""])
-        for warning in node_input.warnings:
+        for warning in evaluation.warnings:
             lines.append(f"- {warning}")
         lines.append("")
 

@@ -22,7 +22,7 @@ from typing import Any
 from google.adk import Agent, Workflow
 from google.adk.agents.readonly_context import ReadonlyContext
 from google.adk.apps import App
-from google.adk.apps.app import EventsCompactionConfig
+from google.adk.apps.app import EventsCompactionConfig, ResumabilityConfig
 from google.adk.models import Gemini
 from google.adk.workflow import DEFAULT_ROUTE, JoinNode, START
 from google.genai import types
@@ -33,21 +33,33 @@ from app.app_utils.memory_plugin import (
     USER_PREFERENCE_STATE_KEY,
     AirlinePreferenceMemoryPlugin,
 )
+from app.app_utils.model_routing import (
+    FAST_MODEL,
+    REASONING_MODEL,
+    ModelRoutingPlugin,
+    get_fast_model_name,
+    get_reasoning_model_name,
+)
 from app.app_utils.observability_plugin import FlightObservabilityPlugin
 from app.flight_catalog import AIRLINES
 from app.models import FlightRequestAnalysis
 from app.nodes import (
     analyze_round_trip_pairs,
+    check_intake_confidence,
+    choose_preferred_airline_option,
+    confirm_itinerary_booking,
     format_itinerary_report,
     format_schedule_conflict,
     guardrail_and_route,
     optimize_and_check_schedule,
     reject_non_flight_request,
     request_missing_details,
+    route_model_tier,
     search_segment_options,
 )
 
-MODEL = "gemini-4-hydrogen"
+MODEL = REASONING_MODEL
+FAST_TIER_MODEL = FAST_MODEL
 
 
 def _build_intake_instruction(ctx: ReadonlyContext) -> str:
@@ -117,19 +129,21 @@ FLIGHT EXTRACTION RULES (only when the request is solely for flight booking/sche
    - Extract per-segment `preferred_airline` (exact airline name or 2-letter IATA code if stated for that segment or overall trip; otherwise `null`).
    - Extract per-segment `preferred_cabin_class` as one of `"economy"`, `"premium_economy"`, `"business"`, or `"first"` if stated for that segment or overall trip; otherwise `null`.
    - Extract `earliest_departure_time` in 24-hour `HH:MM` format ONLY if the user specified a departure time constraint (e.g., "after 2pm" -> `"14:00"`).
+3. Escalation signal (`needs_complex_reasoning`):
+   - Set `needs_complex_reasoning=true` ONLY if the prompt contains ambiguous relative dates, complex multi-leg rules, or conflicting constraints that should be re-parsed by the reasoning model tier; otherwise `false`.
 """
 
 
-def create_intake_agent() -> Agent:
-    """Create the single-turn Gemini LLM intake node for parsing flight requests."""
+def create_fast_intake_agent() -> Agent:
+    """Create the low-latency fast-tier intake agent for straightforward requests."""
     return Agent(
-        name="request_intake_agent",
+        name="fast_intake_agent",
         description=(
-            "Classifies whether a request is strictly for booking single, round-trip, "
-            "or multi-legged flights and extracts structured segments and preferences."
+            "Fast-tier intake classifier and parser for simple single/round-trip "
+            "flight requests and rapid out-of-scope screening."
         ),
         model=Gemini(
-            model=MODEL,
+            model=get_fast_model_name(),
             retry_options=types.HttpRetryOptions(attempts=3),
         ),
         instruction=_build_intake_instruction,
@@ -137,30 +151,99 @@ def create_intake_agent() -> Agent:
     )
 
 
+def create_complex_intake_agent() -> Agent:
+    """Create the high-reasoning intake agent for multi-leg and nuanced requests."""
+    return Agent(
+        name="complex_intake_agent",
+        description=(
+            "Reasoning-tier intake parser for multi-legged itineraries, mixed "
+            "per-segment preferences, relative dates, and fast-tier escalations."
+        ),
+        model=Gemini(
+            model=get_reasoning_model_name(),
+            retry_options=types.HttpRetryOptions(attempts=3),
+        ),
+        instruction=_build_intake_instruction,
+        output_schema=FlightRequestAnalysis,
+    )
+
+
+def create_intake_agent() -> Agent:
+    """Backwards-compatible alias returning the reasoning-tier intake agent."""
+    return create_complex_intake_agent()
+
+
 def build_flight_workflow(
     *,
     intake_node: Any | None = None,
+    fast_intake_node: Any | None = None,
+    complex_intake_node: Any | None = None,
     workflow_name: str = "travel_flight_agent",
 ) -> Workflow:
     """Build and statically validate the ADK 2.0 multi-leg flight graph workflow.
 
     Graph topology:
         START
-          -> request_intake_agent (LLM structured parser & scope classifier)
+          -> route_model_tier (strategic fast vs. reasoning complexity router)
+             |-- "fast"      -> fast_intake_agent (FAST_MODEL)
+                                  -> check_intake_confidence
+                                     |-- "escalate" -> complex_intake_agent
+                                     |-- "continue" -> guardrail_and_route
+             |-- "reasoning" -> complex_intake_agent (REASONING_MODEL)
+                                  -> guardrail_and_route
           -> guardrail_and_route (deterministic scope & segment validator/router)
              |-- "reject"   -> reject_non_flight_request
              |-- "clarify"  -> request_missing_details
              |-- "schedule" -> (search_segment_options, analyze_round_trip_pairs) [parallel]
                                  -> join_flight_analysis [JoinNode]
                                  -> optimize_and_check_schedule
-                                    |-- "feasible" -> format_itinerary_report
+                                    |-- "feasible" -> choose_preferred_airline_option [HITL RequestInput]
+                                                        -> confirm_itinerary_booking [HITL require_confirmation]
+                                                        -> format_itinerary_report
                                     |-- "conflict" -> format_schedule_conflict
     """
-    intake = intake_node if intake_node is not None else create_intake_agent()
     join_flight_analysis = JoinNode(
         name="join_flight_analysis",
         description="Synchronizes parallel segment flight search and round-trip pair analysis.",
     )
+
+    if intake_node is not None:
+        # Single-stub mode for deterministic unit tests supplying one intake node.
+        intake_edges: list[Any] = [
+            (START, route_model_tier, intake_node, guardrail_and_route),
+        ]
+    else:
+        fast_intake = (
+            fast_intake_node
+            if fast_intake_node is not None
+            else create_fast_intake_agent()
+        )
+        complex_intake = (
+            complex_intake_node
+            if complex_intake_node is not None
+            else create_complex_intake_agent()
+        )
+        intake_edges = [
+            (START, route_model_tier),
+            (
+                route_model_tier,
+                {
+                    "fast": fast_intake,
+                    "reasoning": complex_intake,
+                    DEFAULT_ROUTE: fast_intake,
+                },
+            ),
+            (fast_intake, check_intake_confidence),
+            (
+                check_intake_confidence,
+                {
+                    "escalate": complex_intake,
+                    "continue": guardrail_and_route,
+                    DEFAULT_ROUTE: guardrail_and_route,
+                },
+            ),
+            (complex_intake, guardrail_and_route),
+        ]
 
     return Workflow(
         # Keep in sync with create_params.root_agent_name in agents-cli-manifest.yaml:
@@ -169,12 +252,12 @@ def build_flight_workflow(
         # anything selecting traces by name stops finding this agent's.
         name=workflow_name,
         description=(
-            "ADK 2.0 graph workflow for checking and optimizing single, round-trip, "
-            "and multi-legged flight schedules with per-segment airline/cabin preferences, "
-            "same-airline round-trip cost optimization, and same-day airport layover checks."
+            "ADK 2.0 resumable graph workflow with strategic multi-model routing and "
+            "Human-in-the-Loop pauses for checking and optimizing single, round-trip, "
+            "and multi-legged flight schedules."
         ),
         edges=[
-            (START, intake, guardrail_and_route),
+            *intake_edges,
             (
                 guardrail_and_route,
                 {
@@ -192,10 +275,15 @@ def build_flight_workflow(
             (
                 optimize_and_check_schedule,
                 {
-                    "feasible": format_itinerary_report,
+                    "feasible": choose_preferred_airline_option,
                     "conflict": format_schedule_conflict,
                     DEFAULT_ROUTE: format_schedule_conflict,
                 },
+            ),
+            (
+                choose_preferred_airline_option,
+                confirm_itinerary_booking,
+                format_itinerary_report,
             ),
         ],
     )
@@ -210,15 +298,22 @@ def create_flight_app(
     *,
     workflow: Workflow | None = None,
     observability_plugin: FlightObservabilityPlugin | None = None,
+    model_routing_plugin: ModelRoutingPlugin | None = None,
     memory_plugin: AirlinePreferenceMemoryPlugin | None = None,
     compaction_config: EventsCompactionConfig | None = None,
+    is_resumable: bool = True,
     app_name: str = "app",
 ) -> App:
-    """Create the ADK App with PII redaction, compaction, and async memory learning."""
+    """Create the resumable ADK App with model routing, PII redaction, compaction, and HITL."""
     obs_plugin = (
         observability_plugin
         if observability_plugin is not None
         else FlightObservabilityPlugin(redact_user_messages=True)
+    )
+    routing_plugin = (
+        model_routing_plugin
+        if model_routing_plugin is not None
+        else ModelRoutingPlugin()
     )
     mem_plugin = (
         memory_plugin
@@ -233,8 +328,9 @@ def create_flight_app(
     return App(
         root_agent=workflow if workflow is not None else root_agent,
         name=app_name,
-        plugins=[obs_plugin, mem_plugin],
+        plugins=[obs_plugin, routing_plugin, mem_plugin],
         events_compaction_config=effective_compaction,
+        resumability_config=ResumabilityConfig(is_resumable=is_resumable),
     )
 
 

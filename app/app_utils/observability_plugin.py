@@ -56,6 +56,10 @@ class _InvocationAudit:
     guardrail_issues: list[str] = field(default_factory=list)
     schedule_summary: dict[str, Any] | None = None
     terminal_node: str | None = None
+    model_routing: dict[str, Any] | None = None
+    paused_for_hitl: bool = False
+    hitl_interrupt_ids: list[str] = field(default_factory=list)
+    hitl_cancelled: bool = False
     error_type: str | None = None
     error_message: str | None = None
 
@@ -67,6 +71,10 @@ def _classify_fulfillment(
     """Compare declared user intent against final workflow outcome."""
     if outcome_status == "error":
         return "error"
+    if outcome_status == "paused_for_human_input":
+        return "awaiting_human_input"
+    if outcome_status == "cancelled_by_user":
+        return "cancelled_by_user"
     if intent_category in ("non_flight", "mixed_request"):
         return (
             "correctly_rejected"
@@ -88,6 +96,10 @@ def _derive_outcome_status(audit: _InvocationAudit) -> str:
     """Derive a canonical outcome label from workflow execution telemetry."""
     if audit.error_type is not None:
         return "error"
+    if audit.paused_for_hitl and audit.terminal_node is None:
+        return "paused_for_human_input"
+    if audit.hitl_cancelled:
+        return "cancelled_by_user"
     if audit.guardrail_decision == "reject" or audit.terminal_node == "reject_non_flight_request":
         return "rejected_out_of_scope"
     if audit.guardrail_decision == "clarify" or audit.terminal_node == "request_missing_details":
@@ -211,8 +223,37 @@ class FlightObservabilityPlugin(BasePlugin):
             if not audit.nodes_visited or audit.nodes_visited[-1] != node_name:
                 audit.nodes_visited.append(node_name)
 
+        # Track HITL execution pauses (RequestInput / require_confirmation interrupts).
+        if event.long_running_tool_ids:
+            interrupt_ids = sorted(event.long_running_tool_ids)
+            audit.paused_for_hitl = True
+            for iid in interrupt_ids:
+                if iid not in audit.hitl_interrupt_ids:
+                    audit.hitl_interrupt_ids.append(iid)
+            log_structured(
+                self._logger,
+                logging.INFO,
+                f"Workflow paused for Human-in-the-Loop input at '{node_name}'",
+                event_type="hitl_pause_requested",
+                invocation_id=audit.invocation_id,
+                session_id=audit.session_id,
+                node=node_name,
+                interrupt_ids=interrupt_ids,
+            )
+
+        # Capture strategic model routing decisions from state deltas.
+        if event.actions and event.actions.state_delta:
+            routing = event.actions.state_delta.get("model_routing")
+            if isinstance(routing, dict):
+                audit.model_routing = routing
+
         output = event.output
         if isinstance(output, dict):
+            if (
+                node_name == "confirm_itinerary_booking"
+                and output.get("error") == "This tool call is rejected."
+            ):
+                audit.hitl_cancelled = True
             # 1. Capture parsed user intent from the intake node (LLM or test stub).
             if "is_flight_booking_request" in output and "trip_type" in output:
                 is_booking = bool(output.get("is_flight_booking_request"))
@@ -364,6 +405,8 @@ class FlightObservabilityPlugin(BasePlugin):
         if audit.error_type is not None:
             outcome["error_type"] = audit.error_type
             outcome["error_message"] = audit.error_message
+        if audit.hitl_interrupt_ids:
+            outcome["hitl_interrupt_ids"] = audit.hitl_interrupt_ids
 
         log_structured(
             self._logger,
@@ -378,6 +421,7 @@ class FlightObservabilityPlugin(BasePlugin):
             intent=audit.intent,
             outcome=outcome,
             fulfillment_status=fulfillment_status,
+            model_routing=audit.model_routing,
             nodes_visited=audit.nodes_visited,
             pii_redaction={
                 "applied": bool(audit.input_pii_redactions and self._redact_user_messages),

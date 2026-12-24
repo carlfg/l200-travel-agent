@@ -570,23 +570,70 @@ def _build_preferred_airline_comparison(
             ),
         )
 
+    pref_legs: list[ScheduledLeg] = []
     legs_summary: list[str] = []
     raw_sum = 0.0
+    learned_set = set(valid_learned)
     for idx, f in enumerate(solved.flights):
         disc = pref_plan.discount_rates.get(idx, 0.0)
         leg_price = round(f.one_way_price_usd * (1.0 - disc), 2)
+        discount_usd = round(f.one_way_price_usd - leg_price, 2)
         raw_sum += f.one_way_price_usd
+        pricing_type = pref_plan.pricing_types.get(idx, "one_way")
+        partner_seg_idx = pref_plan.paired_partners.get(idx)
+        pref_legs.append(
+            ScheduledLeg(
+                leg_number=idx + 1,
+                segment_index=idx,
+                flight_number=f.flight_number,
+                airline_code=f.airline_code,
+                airline_name=f.airline_name,
+                origin=f.origin,
+                origin_name=f.origin_name,
+                destination=f.destination,
+                destination_name=f.destination_name,
+                departure_local=f.departure_local,
+                arrival_local=f.arrival_local,
+                duration_minutes=f.duration_minutes,
+                duration_formatted=format_duration(f.duration_minutes),
+                cabin_class=f.cabin_class,
+                base_one_way_price_usd=f.one_way_price_usd,
+                discount_usd=discount_usd,
+                final_price_usd=leg_price,
+                pricing_type=pricing_type,  # type: ignore[arg-type]
+                paired_with_leg=(partner_seg_idx + 1) if partner_seg_idx is not None else None,
+                is_learned_preferred_airline=f.airline_code in learned_set,
+            )
+        )
         legs_summary.append(
             f"Leg {idx + 1}: {f.origin} -> {f.destination} ({f.airline_name} `{f.flight_number}`, "
             f"{format_duration(f.duration_minutes)}, ${leg_price:,.2f})"
         )
 
+    pref_layovers: list[LayoverDetail] = []
     layover_summary: list[str] = []
     for idx in range(len(solved.flights) - 1):
-        conn = _check_connection(solved.flights[idx], solved.flights[idx + 1])
+        prev_f = solved.flights[idx]
+        curr_f = solved.flights[idx + 1]
+        conn = _check_connection(prev_f, curr_f)
         if conn.same_day:
+            pref_layovers.append(
+                LayoverDetail(
+                    after_leg=idx + 1,
+                    before_leg=idx + 2,
+                    same_day=True,
+                    airport_code=prev_f.destination,
+                    airport_name=prev_f.destination_name,
+                    arrival_airport_code=prev_f.destination,
+                    departure_airport_code=curr_f.origin,
+                    layover_minutes=conn.gap_minutes,
+                    layover_formatted=format_duration(conn.gap_minutes),
+                    minimum_connection_minutes=conn.mct_minutes,
+                    status=conn.status,
+                )
+            )
             layover_summary.append(
-                f"Same-day layover at {solved.flights[idx].destination} "
+                f"Same-day layover at {prev_f.destination} "
                 f"(between Leg {idx + 1} & Leg {idx + 2}): {format_duration(conn.gap_minutes)}"
             )
 
@@ -601,7 +648,10 @@ def _build_preferred_airline_comparison(
         cost_difference_usd=cost_diff,
         round_trip_applied=bool(pref_plan.pair_descriptions),
         round_trip_savings_usd=rt_savings,
+        total_flight_minutes=solved.total_flight_minutes,
         total_flight_formatted=format_duration(solved.total_flight_minutes),
+        legs=pref_legs,
+        same_day_layovers=pref_layovers,
         legs_summary=legs_summary,
         same_day_layover_summary=layover_summary,
     )

@@ -78,7 +78,10 @@ def test_production_workflow_graph_structure_and_exports() -> None:
     node_names = {n.name for n in root_agent.graph.nodes}
     expected_nodes = {
         "__START__",
-        "request_intake_agent",
+        "route_model_tier",
+        "fast_intake_agent",
+        "check_intake_confidence",
+        "complex_intake_agent",
         "guardrail_and_route",
         "reject_non_flight_request",
         "request_missing_details",
@@ -86,6 +89,8 @@ def test_production_workflow_graph_structure_and_exports() -> None:
         "analyze_round_trip_pairs",
         "join_flight_analysis",
         "optimize_and_check_schedule",
+        "choose_preferred_airline_option",
+        "confirm_itinerary_booking",
         "format_itinerary_report",
         "format_schedule_conflict",
     }

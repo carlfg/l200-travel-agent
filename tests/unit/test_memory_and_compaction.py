@@ -28,6 +28,7 @@ from google.adk.events.event_actions import EventActions, EventCompaction
 from google.adk.memory.in_memory_memory_service import InMemoryMemoryService
 from google.adk.sessions import InMemorySessionService
 from google.adk.workflow import node
+from google.adk.workflow.utils._workflow_hitl_utils import create_request_input_response
 from google.genai import types
 
 from app.agent import (
@@ -343,12 +344,37 @@ async def test_cross_session_hydration_and_option_a_preferred_airline_comparison
     runner_2 = Runner(app=app_2, session_service=ss_2, memory_service=shared_memory)
 
     s2_texts: list[str] = []
+    paused_inv_id: str | None = None
+    paused_interrupt_id: str | None = None
     async for ev in runner_2.run_async(
         user_id="loyal_delta_user",
         session_id=s2.id,
         new_message=types.Content(
             role="user",
             parts=[types.Part.from_text(text="Book LAX to ORD round trip")],
+        ),
+    ):
+        paused_inv_id = ev.invocation_id
+        if ev.long_running_tool_ids:
+            paused_interrupt_id = next(iter(ev.long_running_tool_ids))
+        if ev.content and ev.content.parts:
+            s2_texts.extend(p.text for p in ev.content.parts if p.text)
+
+    # Option A HITL pause asks traveler whether to keep lowest_cost or switch to Delta.
+    assert paused_interrupt_id == "preferred_airline_choice"
+    assert paused_inv_id is not None
+
+    async for ev in runner_2.run_async(
+        user_id="loyal_delta_user",
+        session_id=s2.id,
+        invocation_id=paused_inv_id,
+        new_message=types.Content(
+            role="user",
+            parts=[
+                create_request_input_response(
+                    paused_interrupt_id, {"choice": "lowest_cost"}
+                )
+            ],
         ),
     ):
         if ev.content and ev.content.parts:

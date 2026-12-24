@@ -95,6 +95,14 @@ class FlightRequestAnalysis(BaseModel):
         default_factory=list,
         description="Required flight details that are missing or ambiguous.",
     )
+    needs_complex_reasoning: bool = Field(
+        default=False,
+        description=(
+            "Set True by the fast intake tier if the request has ambiguous dates, "
+            "complex multi-leg constraints, or conflicting preferences that warrant "
+            "escalation to the reasoning model tier."
+        ),
+    )
 
 
 class NormalizedSegment(BaseModel):
@@ -223,6 +231,17 @@ class ScheduledLeg(BaseModel):
     is_learned_preferred_airline: bool = False
 
 
+class CarrierChoiceResponse(BaseModel):
+    """Structured Human-in-the-Loop response for Option A preferred airline selection."""
+
+    choice: Literal["lowest_cost", "preferred_airline"] = Field(
+        description=(
+            "Select 'lowest_cost' to keep the cheapest feasible schedule, or "
+            "'preferred_airline' to book your learned preferred airline option."
+        )
+    )
+
+
 class PreferredAirlineComparison(BaseModel):
     """Option A comparison showing the best feasible schedule on the user's learned preferred airline."""
 
@@ -234,7 +253,10 @@ class PreferredAirlineComparison(BaseModel):
     cost_difference_usd: float | None = None
     round_trip_applied: bool = False
     round_trip_savings_usd: float = 0.0
+    total_flight_minutes: int = 0
     total_flight_formatted: str | None = None
+    legs: list[ScheduledLeg] = Field(default_factory=list)
+    same_day_layovers: list[LayoverDetail] = Field(default_factory=list)
     legs_summary: list[str] = Field(default_factory=list)
     same_day_layover_summary: list[str] = Field(default_factory=list)
     note: str | None = None
@@ -285,5 +307,8 @@ class ScheduleEvaluationResult(BaseModel):
     )
     learned_preferred_airlines: list[str] = Field(default_factory=list)
     preferred_airline_comparison: PreferredAirlineComparison | None = None
+    human_selected_option: Literal["lowest_cost", "preferred_airline"] | None = None
+    human_confirmed: bool = False
+    confirmation_reasons: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     conflict_reasons: list[str] = Field(default_factory=list)

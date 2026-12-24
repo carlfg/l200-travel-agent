@@ -220,10 +220,26 @@ def create_compaction_config(
     compaction_interval: int = 4,
     overlap_size: int = 1,
     llm_summarizer: LlmEventSummarizer | None = None,
+    use_fast_llm_summarizer: bool = False,
 ) -> EventsCompactionConfig:
-    """Create the default ADK 2.0 EventsCompactionConfig for travel-flight-agent."""
+    """Create the default ADK 2.0 EventsCompactionConfig for travel-flight-agent.
+
+    When `use_fast_llm_summarizer=True` (and no explicit `llm_summarizer` is
+    passed), uses the low-cost FAST_MODEL tier via `LlmEventSummarizer` with
+    deterministic preference-digest fallback.
+    """
+    effective_llm_summarizer = llm_summarizer
+    if effective_llm_summarizer is None and use_fast_llm_summarizer:
+        from google.adk.models import Gemini
+
+        from app.app_utils.model_routing import get_fast_model_name
+
+        effective_llm_summarizer = LlmEventSummarizer(
+            llm=Gemini(model=get_fast_model_name()),
+            prompt_template=FLIGHT_COMPACTION_PROMPT_TEMPLATE,
+        )
     return EventsCompactionConfig(
-        summarizer=FlightHistorySummarizer(llm_summarizer=llm_summarizer),
+        summarizer=FlightHistorySummarizer(llm_summarizer=effective_llm_summarizer),
         compaction_interval=compaction_interval,
         overlap_size=overlap_size,
     )

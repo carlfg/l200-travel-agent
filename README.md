@@ -10,7 +10,12 @@ Built with Google ADK 2.0 (`google.adk.Workflow`, `START`, `JoinNode`, `@node`, 
 START
   │
   ▼
-request_intake_agent  (Gemini LLM Agent, single_turn, output_schema=FlightRequestAnalysis)
+route_model_tier  (Deterministic complexity router: fast vs. reasoning tier)
+  ├── "fast"      ──► fast_intake_agent (FAST_MODEL)
+  │                     └── check_intake_confidence
+  │                           ├── "escalate" ──► complex_intake_agent
+  │                           └── "continue" ──► guardrail_and_route
+  └── "reasoning" ──► complex_intake_agent (REASONING_MODEL) ──► guardrail_and_route
   │
   ▼
 guardrail_and_route   (Deterministic scope guardrail & segment validator/router)
@@ -25,7 +30,9 @@ guardrail_and_route   (Deterministic scope guardrail & segment validator/router)
                      │
                      ▼
                  optimize_and_check_schedule     (Timezone-aware DP scheduler & RT optimizer)
-                     ├── "feasible" ──► format_itinerary_report
+                     ├── "feasible" ──► choose_preferred_airline_option  (HITL RequestInput)
+                     │                    └── confirm_itinerary_booking  (HITL require_confirmation)
+                     │                          └── format_itinerary_report
                      └── "conflict" ──► format_schedule_conflict
 ```
 
@@ -40,6 +47,10 @@ guardrail_and_route   (Deterministic scope guardrail & segment validator/router)
 - **Explicit Intent vs. Outcome Audit Logging:** `FlightObservabilityPlugin` (`app/app_utils/observability_plugin.py`) emits structured `request_received`, `intent_classified`, `schedule_evaluated`, and `invocation_outcome` audit records explicitly comparing parsed user intent against final workflow outcome and `fulfillment_status`.
 - **History Compaction & Preference-Preserving Summarization:** Configures ADK `EventsCompactionConfig` with `FlightHistorySummarizer` (`app/app_utils/compaction.py`) to compact long sessions on a sliding window while preserving learned airline/cabin preferences and scrubbing PII.
 - **Async Background Memory & Preferred Airline Highlighting (Option A):** `AirlinePreferenceMemoryPlugin` (`app/app_utils/memory_plugin.py`) learns user preferred airlines across turns, persists distilled preference profiles asynchronously via `asyncio.create_task()` to `VertexAiMemoryBankService` (or `InMemoryMemoryService` locally), hydrates preferences across new sessions, badges preferred airlines (`★ Your Preferred Airline`), and adds a side-by-side **"Your Preferred Airline Option"** comparison callout whenever another airline is cheaper.
+- **Strategic Multi-Model Routing:** `route_model_tier` and `ModelRoutingPlugin` (`app/app_utils/model_routing.py`) dynamically route simple single/round-trip and out-of-scope prompts to `FAST_MODEL` (`gemini-2.5-flash`) and complex multi-leg, mixed-preference, or relative-date requests to `REASONING_MODEL` (`gemini-4-hydrogen`), with automatic fast-to-reasoning escalation via `check_intake_confidence`.
+- **Explicit Human-in-the-Loop (HITL) Execution Pauses:** `App` enables `ResumabilityConfig(is_resumable=True)` with two native ADK 2.0 HITL pause gates (`app/app_utils/hitl.py`):
+  - **`choose_preferred_airline_option` (`RequestInput`):** Pauses when a learned preferred airline costs more than the cheapest carrier so the traveler can choose `"lowest_cost"` or `"preferred_airline"` before finalizing.
+  - **`confirm_itinerary_booking` (`@node(require_confirmation=...)`):** Pauses for explicit approval on high-value fares (`>= \$2,500`), First Class segments, or schedules with tight-connection / airport-change warnings.
 
 ## Project Structure
 
@@ -56,8 +67,10 @@ travel-flight-agent/
 │   └── app_utils/
 │       ├── a2a.py             # A2A protocol route wiring
 │       ├── compaction.py      # Sliding-window EventsCompactionConfig & FlightHistorySummarizer
+│       ├── hitl.py            # HITL confirmation thresholds & carrier selection helpers
 │       ├── logging_config.py  # Structured JSON logging + OpenTelemetry trace correlation
 │       ├── memory_plugin.py   # Async background memory persistence & airline preference learning
+│       ├── model_routing.py   # Strategic fast/reasoning complexity router & ModelRoutingPlugin
 │       ├── observability_plugin.py # ADK BasePlugin for pre-LLM PII scrubbing & intent/outcome audit logs
 │       ├── pii_redaction.py   # Travel-safe PII/secret detection and masking
 │       └── services.py        # Shared ADK session/artifact/memory services

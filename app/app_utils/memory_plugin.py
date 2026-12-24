@@ -50,6 +50,8 @@ class _TurnPreferenceSignals:
     explicit_cabins: list[str] = field(default_factory=list)
     airports: list[str] = field(default_factory=list)
     had_valid_flight_request: bool = False
+    paused_for_hitl: bool = False
+    cancelled_by_user: bool = False
 
 
 def empty_preference_profile() -> dict[str, Any]:
@@ -313,9 +315,34 @@ class AirlinePreferenceMemoryPlugin(BasePlugin):
         inv_id = invocation_context.invocation_id or "unknown"
         signals = self._turn_signals.setdefault(inv_id, _TurnPreferenceSignals())
         node_name = event.node_info.name if event.node_info else ""
+        if event.long_running_tool_ids:
+            signals.paused_for_hitl = True
         output = event.output
         if not isinstance(output, dict):
             return None
+
+        if (
+            node_name == "confirm_itinerary_booking"
+            and output.get("error") == "This tool call is rejected."
+        ):
+            signals.cancelled_by_user = True
+            return None
+
+        if node_name in ("choose_preferred_airline_option", "confirm_itinerary_booking") and output.get("feasible") is True:
+            # Update selected airlines if the human picked their preferred airline during HITL resume.
+            signals.paused_for_hitl = False
+            signals.selected_airline_codes = [
+                str(leg["airline_code"])
+                for leg in (output.get("legs") or [])
+                if isinstance(leg, dict) and leg.get("airline_code")
+            ]
+            if not signals.had_valid_flight_request:
+                signals.had_valid_flight_request = True
+                for leg in output.get("legs") or []:
+                    if isinstance(leg, dict):
+                        for field_name in ("origin", "destination"):
+                            if leg.get(field_name):
+                                signals.airports.append(str(leg[field_name]))
 
         if node_name == "guardrail_and_route" and output.get("status") == "schedule":
             validated = output.get("validated_request")
@@ -348,7 +375,13 @@ class AirlinePreferenceMemoryPlugin(BasePlugin):
         inv_id = invocation_context.invocation_id or "unknown"
         signals = self._turn_signals.pop(inv_id, None)
         session = invocation_context.session
-        if signals is None or session is None or not signals.had_valid_flight_request:
+        if (
+            signals is None
+            or session is None
+            or not signals.had_valid_flight_request
+            or signals.paused_for_hitl
+            or signals.cancelled_by_user
+        ):
             return
 
         updated_profile = merge_preference_profile(
