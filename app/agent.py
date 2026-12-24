@@ -26,6 +26,8 @@ from google.adk.models import Gemini
 from google.adk.workflow import DEFAULT_ROUTE, JoinNode, START
 from google.genai import types
 
+from app.app_utils.logging_config import configure_structured_logging
+from app.app_utils.observability_plugin import FlightObservabilityPlugin
 from app.models import FlightRequestAnalysis
 from app.nodes import (
     analyze_round_trip_pairs,
@@ -154,9 +156,28 @@ def build_flight_workflow(
     )
 
 
+configure_structured_logging()
+
 root_agent = build_flight_workflow()
 
-app = App(
-    root_agent=root_agent,
-    name="app",
-)
+
+def create_flight_app(
+    *,
+    workflow: Workflow | None = None,
+    observability_plugin: FlightObservabilityPlugin | None = None,
+    app_name: str = "app",
+) -> App:
+    """Create the ADK App with PII redaction and intent-vs-outcome observability."""
+    plugin = (
+        observability_plugin
+        if observability_plugin is not None
+        else FlightObservabilityPlugin(redact_user_messages=True)
+    )
+    return App(
+        root_agent=workflow if workflow is not None else root_agent,
+        name=app_name,
+        plugins=[plugin],
+    )
+
+
+app = create_flight_app(workflow=root_agent)

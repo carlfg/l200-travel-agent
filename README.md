@@ -35,6 +35,9 @@ guardrail_and_route   (Deterministic scope guardrail & segment validator/router)
 - **Per-Segment Preferences:** Each leg can independently specify a preferred airline (name or 2-letter IATA code) and cabin class (`economy`, `premium_economy`, `business`, or `first`).
 - **Same-Airline Round-Trip Cost Optimization:** Automatically detects direct round-trip pairs (including opposite legs embedded in multi-leg itineraries) and closed-loop circle trips, applying same-airline round-trip discounts whenever airline preferences permit and it reduces total trip cost.
 - **Timezone-Aware Schedule & Layover Checking:** Computes exact flight lengths across airport timezones, enforces chronological ordering and minimum connection times (45m domestic / 90m international), detects overlapping schedules, and reports exact same-day airport layover times between flights.
+- **Structured JSON Logging & OTel Trace Correlation:** Emits Cloud-Logging-compatible single-line JSON logs (`app/app_utils/logging_config.py`) automatically correlated with active OpenTelemetry spans (`logging.googleapis.com/trace`, `spanId`, `trace_sampled`).
+- **Defense-in-Depth PII Redaction:** Automatically detects and masks payment cards (Luhn-validated), SSNs, emails, phone numbers, passports, Known Traveler Numbers, labeled DOBs, loyalty numbers, and secrets (`app/app_utils/pii_redaction.py`) both **before LLM inference** (via ADK `BasePlugin.on_user_message_callback`) and inside **all structured logs**, while preserving IATA codes, flight numbers, dates, and prices.
+- **Explicit Intent vs. Outcome Audit Logging:** `FlightObservabilityPlugin` (`app/app_utils/observability_plugin.py`) emits structured `request_received`, `intent_classified`, `schedule_evaluated`, and `invocation_outcome` audit records explicitly comparing parsed user intent against final workflow outcome and `fulfillment_status`.
 
 ## Project Structure
 
@@ -48,7 +51,12 @@ travel-flight-agent/
 │   ├── tools.py               # Deterministic guardrail normalization & segment search helpers
 │   ├── nodes.py               # ADK 2.0 @node FunctionNodes and terminal report formatters
 │   ├── fast_api_app.py        # FastAPI + A2A serving entrypoint
-│   └── app_utils/             # Session, artifact, and A2A helpers
+│   └── app_utils/
+│       ├── a2a.py             # A2A protocol route wiring
+│       ├── logging_config.py  # Structured JSON logging + OpenTelemetry trace correlation
+│       ├── observability_plugin.py # ADK BasePlugin for pre-LLM PII scrubbing & intent/outcome audit logs
+│       ├── pii_redaction.py   # Travel-safe PII/secret detection and masking
+│       └── services.py        # Shared ADK session/artifact services
 ├── tests/
 │   ├── unit/                  # Catalog, scheduler, and full ADK 2.0 Workflow graph tests
 │   ├── integration/           # Streaming & FastAPI/A2A E2E tests

@@ -16,12 +16,14 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from google.adk import Context, Event
 from google.adk.workflow import node
 from google.genai import types
 
+from app.app_utils.logging_config import get_structured_logger, log_structured
 from app.models import (
     FlightRequestAnalysis,
     FlightSearchBundle,
@@ -48,6 +50,8 @@ _CABIN_LABELS: dict[str, str] = {
     "first": "First",
 }
 
+_LOGGER = get_structured_logger("nodes")
+
 
 def _model_text_event(text: str) -> Event:
     """Create a terminal Event carrying both user-visible model text and output."""
@@ -67,6 +71,19 @@ def guardrail_and_route(node_input: FlightRequestAnalysis, ctx: Context) -> Even
     ctx.state["guardrail_status"] = outcome.status
     if outcome.validated_request is not None:
         ctx.state["validated_flight_request"] = outcome.validated_request.model_dump()
+    log_structured(
+        _LOGGER,
+        logging.INFO,
+        f"Guardrail routed request to '{outcome.status}'",
+        event_type="guardrail_decision",
+        node="guardrail_and_route",
+        is_flight_booking_request=node_input.is_flight_booking_request,
+        contains_non_flight_request=node_input.contains_non_flight_request,
+        trip_type=node_input.trip_type,
+        route=outcome.status,
+        reason=outcome.reason,
+        issue_count=len(outcome.issues),
+    )
     return Event(
         output=outcome.model_dump(),
         route=outcome.status,
@@ -78,7 +95,18 @@ def search_segment_options(node_input: GuardrailOutcome) -> FlightSearchBundle:
     """Parallel branch 1: find candidate flights for every requested segment."""
     if node_input.validated_request is None:
         return FlightSearchBundle(trip_type="one_way", segment_results=[])
-    return search_all_segments(node_input.validated_request)
+    bundle = search_all_segments(node_input.validated_request)
+    log_structured(
+        _LOGGER,
+        logging.INFO,
+        "Completed parallel segment flight search",
+        event_type="segment_search_completed",
+        node="search_segment_options",
+        trip_type=bundle.trip_type,
+        segment_count=len(bundle.segment_results),
+        option_counts=[len(s.options) for s in bundle.segment_results],
+    )
+    return bundle
 
 
 @node(name="analyze_round_trip_pairs")
@@ -86,7 +114,17 @@ def analyze_round_trip_pairs(node_input: GuardrailOutcome) -> RoundTripAnalysis:
     """Parallel branch 2: detect round-trip and circle-trip same-airline opportunities."""
     if node_input.validated_request is None:
         return RoundTripAnalysis()
-    return analyze_round_trip_opportunities(node_input.validated_request)
+    analysis = analyze_round_trip_opportunities(node_input.validated_request)
+    log_structured(
+        _LOGGER,
+        logging.INFO,
+        "Completed parallel round-trip opportunity analysis",
+        event_type="round_trip_analysis_completed",
+        node="analyze_round_trip_pairs",
+        direct_pair_count=len(analysis.direct_pairs),
+        circle_trip_eligible=analysis.circle_trip_eligible,
+    )
+    return analysis
 
 
 @node(name="optimize_and_check_schedule")
@@ -101,6 +139,23 @@ def optimize_and_check_schedule(node_input: dict[str, Any], ctx: Context) -> Eve
     evaluation = evaluate_and_optimize_schedule(search_bundle, rt_analysis)
     ctx.state["schedule_evaluation"] = evaluation.model_dump()
     route = "feasible" if evaluation.feasible else "conflict"
+    log_structured(
+        _LOGGER,
+        logging.INFO if evaluation.feasible else logging.WARNING,
+        f"Schedule optimization finished with route='{route}'",
+        event_type="schedule_optimization_completed",
+        node="optimize_and_check_schedule",
+        route=route,
+        feasible=evaluation.feasible,
+        trip_type=evaluation.trip_type,
+        leg_count=len(evaluation.legs),
+        same_day_layover_count=len(evaluation.same_day_layovers),
+        round_trip_applied=evaluation.round_trip_summary.applied,
+        total_cost_usd=evaluation.total_cost_usd,
+        total_savings_usd=evaluation.round_trip_summary.total_savings_usd,
+        warning_count=len(evaluation.warnings),
+        conflict_count=len(evaluation.conflict_reasons),
+    )
     return Event(
         output=evaluation.model_dump(),
         route=route,

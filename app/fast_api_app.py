@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import contextlib
+import logging
 import os
 from collections.abc import AsyncIterator
 
@@ -24,8 +25,15 @@ from google.adk.runners import Runner
 
 from app.app_utils import services
 from app.app_utils.a2a import attach_a2a_routes
+from app.app_utils.logging_config import (
+    configure_structured_logging,
+    get_structured_logger,
+    log_structured,
+)
 
 load_dotenv()
+configure_structured_logging()
+_LOGGER = get_structured_logger("fast_api_app")
 allow_origins = (
     os.getenv("ALLOW_ORIGINS", "").split(",") if os.getenv("ALLOW_ORIGINS") else None
 )
@@ -58,6 +66,15 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         runner=runner,
         task_store=InMemoryTaskStore(),
         rpc_path=f"/a2a/{adk_app.name}",
+    )
+    log_structured(
+        _LOGGER,
+        logging.INFO,
+        "FastAPI agent server initialized",
+        event_type="server_startup",
+        agent_name=root_agent.name,
+        app_name=adk_app.name,
+        otel_to_cloud=otel_to_cloud,
     )
     yield
 
